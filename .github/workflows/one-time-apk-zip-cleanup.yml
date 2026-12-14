@@ -1,0 +1,77 @@
+name: One-time old APK and ZIP cleanup
+on:
+  push:
+    branches: ['maintenance/apk-zip-cleanup-20261214']
+    paths: ['.github/workflows/one-time-apk-zip-cleanup.yml']
+permissions:
+  actions: write
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Keep newest per variant and remove obsolete packages
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, re, subprocess, collections
+          base = 'repos/' + os.environ['GITHUB_REPOSITORY']
+          def api_pages(path):
+              return json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',path], text=True))
+          def inventory():
+              artifacts = [a for p in api_pages(base+'/actions/artifacts?per_page=100') for a in p.get('artifacts',[])]
+              releases = [r for p in api_pages(base+'/releases?per_page=100') for r in p]
+              return artifacts,releases
+          def protected(name):
+              return bool(re.search(r'(?i)(keystore|signing|private.?key|\.jks|\.aab|(?:^|[-_. ])aab(?:$|[-_. ])|bundle|backup|source|mapping|symbols|lint|coverage|report)',name))
+          def family(name):
+              name=name.lower()
+              name=re.sub(r'(?<![a-z0-9])v?\d+(?:[._-]\d+){1,4}(?![a-z0-9])','',name)
+              name=re.sub(r'(?<![a-z0-9])(?:build|version|vc|run)[-_ ]*\d+(?![a-z0-9])','',name)
+              return re.sub(r'[-_. ]+','-',name).strip('-')
+          arts,rels=inventory()
+          groups=collections.defaultdict(list)
+          for a in arts:
+              name=a.get('name','')
+              if a.get('expired') or a.get('size_in_bytes',0)<=0 or protected(name):
+                  continue
+              if not re.search(r'(?i)(?:apk|zip)',name):
+                  continue
+              branch=(a.get('workflow_run') or {}).get('head_branch') or 'unknown'
+              groups[('artifact',branch,family(name))].append((a.get('created_at',''),a['id'],a['size_in_bytes'],name))
+          for r in rels:
+              if r.get('draft'):
+                  continue
+              channel='preview' if r.get('prerelease') else 'stable'
+              for a in r.get('assets',[]):
+                  name=a.get('name','')
+                  if not name.lower().endswith(('.apk','.zip')) or protected(name) or a.get('state')!='uploaded' or a.get('size',0)<=0:
+                      continue
+                  groups[('release',channel,family(name))].append((r.get('published_at') or r.get('created_at',''),a['id'],a['size'],name))
+          planned=[]
+          for group,entries in sorted(groups.items()):
+              entries.sort(key=lambda x:(x[0],x[1]),reverse=True)
+              print('KEEP',group,entries[0][1],entries[0][3],flush=True)
+              for entry in entries[1:]:
+                  planned.append((group[0],entry))
+          print('PLAN',len(planned),'files',sum(e[2] for _,e in planned),'bytes',flush=True)
+          deleted=[]; failed=[]
+          for kind,e in planned:
+              route=base+('/actions/artifacts/' if kind=='artifact' else '/releases/assets/')+str(e[1])
+              try:
+                  subprocess.run(['gh','api','-X','DELETE',route],check=True)
+                  deleted.append((kind,e))
+                  print('DELETED',kind,e[1],e[3],e[2],flush=True)
+              except subprocess.CalledProcessError:
+                  failed.append((kind,e))
+                  print('DELETE_FAILED',kind,e[1],e[3],flush=True)
+          remaining_arts,remaining_rels=inventory()
+          remaining={'artifact':{a['id'] for a in remaining_arts},'release':{a['id'] for r in remaining_rels for a in r.get('assets',[])}}
+          verified=[(k,e) for k,e in deleted if e[1] not in remaining[k]]
+          print('VERIFIED_DELETED',len(verified),'BYTES',sum(e[2] for _,e in verified),'FAILED',len(failed),'UNVERIFIED',len(deleted)-len(verified),flush=True)
+          if failed or len(verified)!=len(deleted):
+              raise SystemExit(1)
+          PY
