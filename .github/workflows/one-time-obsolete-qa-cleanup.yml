@@ -1,0 +1,40 @@
+name: One-time obsolete QA APK cleanup
+on:
+  push:
+    branches: ['maintenance/apk-zip-cleanup-20261214']
+    paths: ['.github/workflows/one-time-obsolete-qa-cleanup.yml']
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Delete explicitly identified superseded QA packages
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          base='repos/'+os.environ['GITHUB_REPOSITORY']
+          keep=json.loads('{"777851804":"GunIzi-UX-Test-v0.11.2.apk","787468414":"GunIzi-v0.16.0.apk"}')
+          remove=json.loads('{"777457102":"GunIzi-v0.8.0-test.apk","777760330":"GunIzi-Stabilite-Test-v0.11.1.apk"}')
+          def inventory():
+              pages=json.loads(subprocess.check_output(['gh','api','--paginate','--slurp',base+'/releases?per_page=100'],text=True))
+              return {str(a['id']):a for page in pages for r in page if not r.get('draft') for a in r.get('assets',[])}
+          assets=inventory()
+          for id,name in keep.items():
+              assert id in assets and assets[id]['name']==name and assets[id]['state']=='uploaded' and assets[id]['size']>0, 'Current package missing: '+name
+              print('KEEP',id,name,flush=True)
+          planned=[]
+          for id,name in remove.items():
+              if id in assets:
+                  assert assets[id]['name']==name and name.lower().endswith('.apk') and id not in keep
+                  planned.append((id,name,assets[id]['size']))
+          for id,name,size in planned:
+              subprocess.run(['gh','api','-X','DELETE',base+'/releases/assets/'+id],check=True)
+              print('DELETED',id,name,size,flush=True)
+          after=inventory()
+          assert all(id not in after for id,_,_ in planned)
+          assert all(id in after for id in keep)
+          print('VERIFIED_DELETED',len(planned),'BYTES',sum(size for _,_,size in planned),flush=True)
+          PY
